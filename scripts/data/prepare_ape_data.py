@@ -76,6 +76,26 @@ def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
                 print(f"Length mismatch {year}.{direction}: inputs={len(inputs)} drafts={len(drafts)} refs={len(refs)} — skipping")
                 continue
 
+            # Row-level sanity check: a draft file that was partially regenerated
+            # or reordered can still match on length, which would silently
+            # misalign source/draft/reference. Drafts echo the source under "src",
+            # so verify it matches the input source (and thus the reference) for
+            # every row before trusting the positional zip below.
+            misaligned = False
+            for i, (inp, draft_row, ref_row) in enumerate(zip(inputs, drafts, refs)):
+                src_text = (inp.get(src_key) or "").strip()
+                draft_src = (draft_row.get("src") or "").strip()
+                ref_src = (ref_row.get(src_key) or "").strip()
+                # Compare on a prefix so trailing-whitespace/normalisation noise
+                # does not trip the guard, but a genuine reordering is caught.
+                if src_text[:120] != draft_src[:120] or src_text[:120] != ref_src[:120]:
+                    print(f"Row misalignment {year}.{direction} at row {i}: "
+                          f"input/draft/ref source prefixes differ — skipping")
+                    misaligned = True
+                    break
+            if misaligned:
+                continue
+
             for inp, draft_row, ref_row in zip(inputs, drafts, refs):
                 records.append({
                     "source": inp[src_key],
