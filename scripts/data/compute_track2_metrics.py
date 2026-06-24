@@ -11,6 +11,7 @@ Enriched filenames include the model slug so multiple models can coexist:
 """
 
 import csv
+import hashlib
 import json
 import logging
 import re
@@ -251,7 +252,16 @@ def main() -> None:
         model_id = meta["model_id"]
         adapter = meta.get("adapter", "")
         base_slug = Path(model_id).name  # e.g. "gemma-4-E2B-it" or "Qwen3.5-9B"
-        model_slug = f"{base_slug}-{Path(adapter).name}" if adapter else base_slug
+        if adapter:
+            adapter_path = Path(adapter)
+            # Keep the basename human-readable (e.g. "ape_refiner") but append a
+            # short stable hash of the FULL adapter path so two distinct adapters
+            # sharing a basename (e.g. both ".../checkpoint-best") don't collide
+            # under one CSV "model" label / enriched filename (issue #20.2).
+            adapter_hash = hashlib.sha1(str(adapter).encode("utf-8")).hexdigest()[:8]
+            model_slug = f"{base_slug}-{adapter_path.name}-{adapter_hash}"
+        else:
+            model_slug = base_slug
 
         input_fname = Path(meta["input_jsonl"]).stem  # e.g. "2023.enzh.noterm"
         parts = input_fname.split(".")
@@ -279,11 +289,13 @@ def main() -> None:
             logger.warning("  WARNING: unknown pair %r, skipping %s", pair, output_rel)
             continue
 
-        # Build ref lookup by first 120 chars of source text.
-        # Use a list of candidates per key so duplicate prefixes are not silently lost.
+        # Build ref lookup by the FULL normalized source text. Track 2 has only
+        # ~5 docs/pair/year, so exact full-source matching is cheap and removes
+        # the prefix-collision ambiguity entirely (issue #18). A list of
+        # candidates per key still guards against truly identical full sources.
         ref_by_src: dict[str, list[dict[str, Any]]] = {}
         for r in refs:
-            key = r.get(src_lang, "").strip()[:120]
+            key = r.get(src_lang, "").strip()
             if key not in ref_by_src:
                 ref_by_src[key] = [r]
             else:
@@ -296,20 +308,22 @@ def main() -> None:
         proper_dicts: list[dict[str, Any]] = []
         random_dicts: list[dict[str, Any]] = []
         matched_rows: list[tuple[str, str, str]] = []
+        unmatched = 0
 
         for out_row in outputs:
             src_text = out_row.get("src", "")
-            src_key = src_text.strip()[:120]
+            src_key = src_text.strip()
             ref_rows = ref_by_src.get(src_key)
             if not ref_rows:
-                logger.warning("  WARNING: no ref match in %s for a src row", year)
+                unmatched += 1
                 continue
             if len(ref_rows) > 1:
                 logger.warning(
-                "Ref key collision for %s: %d refs share the same 120-char prefix. Using first match.",
-                src_key,
-                len(ref_rows),
-            )
+                    "Ref key collision for %s %s: %d refs share an identical full source. Using first match.",
+                    year,
+                    pair,
+                    len(ref_rows),
+                )
             ref_row = ref_rows[0]
             mt_text = out_row.get("mt", "")
             ref_text = ref_row.get(tgt_lang, "")
@@ -322,6 +336,15 @@ def main() -> None:
             proper_dicts.append(ref_row.get("proper", {}) or {})
             random_dicts.append(ref_row.get("random", {}) or {})
             matched_rows.append((ref_text, src_text, mt_text))
+
+        if unmatched:
+            logger.error(
+                "  %d/%d output rows in %s had NO matching reference (matched on full source) "
+                "and were excluded; metric covers fewer rows than expected.",
+                unmatched,
+                len(outputs),
+                output_rel,
+            )
 
         if not mt_texts:
             logger.warning("  SKIP (no matched rows): %s", output_rel)

@@ -207,6 +207,7 @@ def main() -> None:
                 "enable_thinking": args.enable_thinking,
                 "thinking_budget": args.thinking_budget,
                 "draft_jsonl": str(args.draft_jsonl) if args.draft_jsonl else None,
+                "adapter": str(args.adapter) if args.adapter else None,
                 "run_eval": args.run_eval,
                 "codecarbon_output_dir": str(codecarbon_output_dir),
                 "codecarbon_country_iso_code": codecarbon_country_iso,
