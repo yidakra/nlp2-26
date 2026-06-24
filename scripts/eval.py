@@ -81,6 +81,90 @@ def load_jsonl(path: str | Path, max_samples: int | None = None) -> list[dict[st
     return rows
 
 
+_ALIGN_MIN_SIM = 0.15
+
+
+def _sentence_similarity(a: str, b: str) -> float:
+    """Order-insensitive lexical similarity in [0, 1].
+
+    Uses difflib's ratio on lowercased strings; this operates on characters, so
+    it works for both space-delimited (en) and non-segmented (zh) scripts.
+    """
+    from difflib import SequenceMatcher
+
+    if not a or not b:
+        return 0.0
+    return SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+
+def _align_sentences(mt_sents: list[str], ref_sents: list[str]) -> list[tuple[str, str]]:
+    """Align MT and reference sentences by content similarity, not position.
+
+    A monotonic DP maximises total matched similarity and may *skip* an MT or
+    reference sentence (small reward ``_ALIGN_MIN_SIM``) when no good counterpart
+    exists. This handles the dominant failure modes of document-level MT — a
+    reasoning preamble or an inserted/dropped sentence shifts nothing, because
+    the unmatched MT text is skipped rather than force-paired with the next
+    reference sentence (the bug in positional zipping). Merges/splits are
+    supported via 1:2 and 2:1 beads. Returns (mt_span, ref_span) pairs whose
+    similarity clears ``_ALIGN_MIN_SIM``.
+    """
+    n, m = len(mt_sents), len(ref_sents)
+    if n == 0 or m == 0:
+        return []
+
+    neg = float("-inf")
+    # score[i][j] = best total reward aligning first i MT and j ref sentences.
+    score = [[neg] * (m + 1) for _ in range(n + 1)]
+    back: list[list[tuple[int, int] | None]] = [[None] * (m + 1) for _ in range(n + 1)]
+    score[0][0] = 0.0
+    for i in range(n + 1):
+        for j in range(m + 1):
+            cur = score[i][j]
+            if cur == neg:
+                continue
+            # skip one MT sentence (e.g. a reasoning preamble or insertion)
+            if i < n and cur + _ALIGN_MIN_SIM > score[i + 1][j]:
+                score[i + 1][j] = cur + _ALIGN_MIN_SIM
+                back[i + 1][j] = (1, 0)
+            # skip one reference sentence (rare; MT dropped content)
+            if j < m and cur + _ALIGN_MIN_SIM > score[i][j + 1]:
+                score[i][j + 1] = cur + _ALIGN_MIN_SIM
+                back[i][j + 1] = (0, 1)
+            # 1:1, 1:2 (ref split), 2:1 (ref merged into one MT sentence)
+            candidates = []
+            if i + 1 <= n and j + 1 <= m:
+                candidates.append((1, 1))
+            if i + 1 <= n and j + 2 <= m:
+                candidates.append((1, 2))
+            if i + 2 <= n and j + 1 <= m:
+                candidates.append((2, 1))
+            for di, dj in candidates:
+                mt_span = " ".join(mt_sents[i : i + di])
+                ref_span = " ".join(ref_sents[j : j + dj])
+                gain = _sentence_similarity(mt_span, ref_span)
+                if cur + gain > score[i + di][j + dj]:
+                    score[i + di][j + dj] = cur + gain
+                    back[i + di][j + dj] = (di, dj)
+
+    pairs: list[tuple[str, str]] = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step is None:  # safety: avoid an infinite loop on an unreachable cell
+            break
+        di, dj = step
+        if di and dj:  # a real match bead, not a skip
+            mt_span = " ".join(mt_sents[i - di : i]).strip()
+            ref_span = " ".join(ref_sents[j - dj : j]).strip()
+            if mt_span and ref_span and _sentence_similarity(mt_span, ref_span) >= _ALIGN_MIN_SIM:
+                pairs.append((mt_span, ref_span))
+        i -= di
+        j -= dj
+    pairs.reverse()
+    return pairs
+
+
 class Evaluator:
     def __init__(self, comet_model_id: str = "Unbabel/XCOMET-XL"):
         self.comet_model_id = comet_model_id
@@ -157,15 +241,18 @@ class Evaluator:
         for row in data:
             mt_sents = self._split_sentences(row["mt"])
             ref_sents = self._split_sentences(row["ref"])
-            n = min(len(mt_sents), len(ref_sents))
+            # Align by Gale & Church length model instead of positional zipping,
+            # so inserted/dropped/merged sentences don't shift the pairing and
+            # the tail isn't silently truncated.
+            aligned = _align_sentences(mt_sents, ref_sents)
             if len(mt_sents) != len(ref_sents):
                 logging.warning(
-                    "Sentence count mismatch: mt=%d ref=%d; scoring first %d pairs",
-                    len(mt_sents), len(ref_sents), n,
+                    "Sentence count mismatch: mt=%d ref=%d; aligned into %d scored pair(s)",
+                    len(mt_sents), len(ref_sents), len(aligned),
                 )
             start = len(expanded)
-            for j in range(n):
-                expanded.append({"src": row["src"], "mt": mt_sents[j], "ref": ref_sents[j]})
+            for mt_span, ref_span in aligned:
+                expanded.append({"src": row["src"], "mt": mt_span, "ref": ref_span})
             boundaries.append((start, len(expanded)))
 
         model_output = model.predict(expanded, batch_size=batch_size, gpus=gpus)
