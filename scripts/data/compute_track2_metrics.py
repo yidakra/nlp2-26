@@ -319,6 +319,8 @@ def main() -> None:
         ref_by_src: dict[str, list[dict[str, Any]]] = {}
         for r in refs:
             key = _norm_src(r.get(src_lang, ""))
+            if not key:
+                continue  # never index references with an empty source
             ref_by_src.setdefault(key, []).append(r)
 
         mt_texts: list[str] = []
@@ -333,7 +335,7 @@ def main() -> None:
         for out_row in outputs:
             src_text = out_row.get("src", "")
             src_key = _norm_src(src_text)
-            ref_rows = ref_by_src.get(src_key)
+            ref_rows = ref_by_src.get(src_key) if src_key else None
             if not ref_rows:
                 unmatched += 1
                 continue
