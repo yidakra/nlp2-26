@@ -42,6 +42,39 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _norm_src(s: str) -> str:
+    """Normalize a source string for exact reference matching.
+
+    Collapses all runs of whitespace to single spaces so trivial formatting
+    differences between the inference input and the reference do not break the
+    match, while keeping the *full* text as the key (no truncation) so two
+    documents that share a boilerplate opening cannot collide.
+    """
+    return " ".join(s.split())
+
+
+# Generic adapter directory names that do not, on their own, identify a run.
+_GENERIC_ADAPTER_NAMES = {
+    "final", "best", "last", "adapter", "output", "outputs", "checkpoint",
+}
+
+
+def _adapter_slug(adapter: str) -> str:
+    """Build a stable, collision-resistant slug from an adapter path.
+
+    Uses the directory basename, but when the basename is a generic checkpoint
+    name (e.g. ``checkpoint-best``, ``final``) it prepends the parent directory
+    so two different runs do not collapse to the same label and overwrite each
+    other's enriched files / CSV rows.
+    """
+    p = Path(adapter)
+    name = p.name
+    is_generic = name.lower() in _GENERIC_ADAPTER_NAMES or name.lower().startswith("checkpoint")
+    if is_generic and p.parent.name:
+        return f"{p.parent.name}-{name}"
+    return name
+
+
 def parse_wandb_args(args: list[str]) -> dict[str, object]:
     d: dict[str, object] = {}
     i = 0
@@ -251,7 +284,7 @@ def main() -> None:
         model_id = meta["model_id"]
         adapter = meta.get("adapter", "")
         base_slug = Path(model_id).name  # e.g. "gemma-4-E2B-it" or "Qwen3.5-9B"
-        model_slug = f"{base_slug}-{Path(adapter).name}" if adapter else base_slug
+        model_slug = f"{base_slug}-{_adapter_slug(adapter)}" if adapter else base_slug
 
         input_fname = Path(meta["input_jsonl"]).stem  # e.g. "2023.enzh.noterm"
         parts = input_fname.split(".")
@@ -279,15 +312,16 @@ def main() -> None:
             logger.warning("  WARNING: unknown pair %r, skipping %s", pair, output_rel)
             continue
 
-        # Build ref lookup by first 120 chars of source text.
-        # Use a list of candidates per key so duplicate prefixes are not silently lost.
+        # Build ref lookup by the *full* (whitespace-normalized) source text.
+        # Track 2 has only ~5 docs/pair/year, so exact matching is cheap and
+        # removes the prefix-collision ambiguity (two docs sharing a boilerplate
+        # opening) entirely. A list per key still surfaces genuine duplicates.
         ref_by_src: dict[str, list[dict[str, Any]]] = {}
         for r in refs:
-            key = r.get(src_lang, "").strip()[:120]
-            if key not in ref_by_src:
-                ref_by_src[key] = [r]
-            else:
-                ref_by_src[key].append(r)
+            key = _norm_src(r.get(src_lang, ""))
+            if not key:
+                continue  # never index references with an empty source
+            ref_by_src.setdefault(key, []).append(r)
 
         mt_texts: list[str] = []
         src_texts: list[str] = []
@@ -297,19 +331,21 @@ def main() -> None:
         random_dicts: list[dict[str, Any]] = []
         matched_rows: list[tuple[str, str, str]] = []
 
+        unmatched = 0
         for out_row in outputs:
             src_text = out_row.get("src", "")
-            src_key = src_text.strip()[:120]
-            ref_rows = ref_by_src.get(src_key)
+            src_key = _norm_src(src_text)
+            ref_rows = ref_by_src.get(src_key) if src_key else None
             if not ref_rows:
-                logger.warning("  WARNING: no ref match in %s for a src row", year)
+                unmatched += 1
                 continue
             if len(ref_rows) > 1:
                 logger.warning(
-                "Ref key collision for %s: %d refs share the same 120-char prefix. Using first match.",
-                src_key,
-                len(ref_rows),
-            )
+                    "Duplicate reference source in %s: %d refs have identical "
+                    "source text; using first.",
+                    year,
+                    len(ref_rows),
+                )
             ref_row = ref_rows[0]
             mt_text = out_row.get("mt", "")
             ref_text = ref_row.get(tgt_lang, "")
@@ -322,6 +358,18 @@ def main() -> None:
             proper_dicts.append(ref_row.get("proper", {}) or {})
             random_dicts.append(ref_row.get("random", {}) or {})
             matched_rows.append((ref_text, src_text, mt_text))
+
+        if unmatched:
+            # An unmatched row means an output document's source did not exactly
+            # match any reference — a real problem for ~5-doc/pair/year Track 2,
+            # not an expected condition. Surface it loudly and aggregated.
+            logger.error(
+                "  %d/%d output rows in %s had NO matching reference source and "
+                "were DROPPED from the metrics.",
+                unmatched,
+                len(outputs),
+                output_rel,
+            )
 
         if not mt_texts:
             logger.warning("  SKIP (no matched rows): %s", output_rel)
