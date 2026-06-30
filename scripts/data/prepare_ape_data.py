@@ -29,6 +29,11 @@ def load_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _norm(s: str) -> str:
+    """Whitespace-normalized source text for row-alignment comparison."""
+    return " ".join(str(s).split())
+
+
 def make_inputs(out_dir: Path) -> None:
     """Create inference-ready JSONL inputs from reference files for training years."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -76,9 +81,23 @@ def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
                 print(f"Length mismatch {year}.{direction}: inputs={len(inputs)} drafts={len(drafts)} refs={len(refs)} — skipping")
                 continue
 
-            for inp, draft_row, ref_row in zip(inputs, drafts, refs):
+            for i, (inp, draft_row, ref_row) in enumerate(zip(inputs, drafts, refs)):
+                src = inp[src_key]
+                # Row-level alignment guard: the equal-length check above does
+                # not catch a draft file that was reordered or partially
+                # regenerated. The draft row carries the source it was produced
+                # from (as "src", or the original language key); assert it lines
+                # up with the input/reference source so we never silently train
+                # on a (draft, reference) pair from different documents.
+                draft_src = draft_row.get("src", draft_row.get(src_key))
+                if draft_src is not None and _norm(draft_src) != _norm(src):
+                    raise ValueError(
+                        f"Source misalignment in {year}.{direction} row {i}: "
+                        f"draft source does not match input/reference source. "
+                        f"Draft and reference files are out of sync."
+                    )
                 records.append({
-                    "source": inp[src_key],
+                    "source": src,
                     "draft": draft_row["mt"],
                     "reference": ref_row[ref_key],
                     "terms": inp["terms"],

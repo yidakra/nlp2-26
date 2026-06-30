@@ -8,6 +8,17 @@
 #   4. Submit APE refiner training job (depends on make_training)
 #   5. Submit 30 APE test-inference jobs (depends on training)
 #
+# PREREQUISITE (Stage 5):
+#   Stage 5's second pass post-edits a *test-set* baseline draft for every test
+#   file, expected at:
+#       outputs/enriched/track2/<year>.<pair>.<mode>.baseline.Qwen3.5-2B.jsonl
+#   Nothing in THIS script produces those drafts — they come from the regular
+#   Track 2 baseline run on the test set, with Qwen3.5-2B as the model:
+#       1) bash scripts/slurm/submit_track2.sh Qwen/Qwen3.5-2B
+#       2) (after those jobs finish) python scripts/data/compute_track2_metrics.py
+#   The pre-flight check below verifies these exist and FAILS LOUDLY (rather than
+#   silently skipping all 30 inference jobs) when they are missing.
+#
 # Usage (from repo root):
 #   bash scripts/slurm/submit_ape_pipeline.sh [adapter_output_dir]
 #
@@ -21,6 +32,46 @@ DRAFTS_DIR="outputs/ape_train/drafts"
 TRAINING_JSONL="outputs/ape_train/ape_training.jsonl"
 TEST_DATA_DIR="test-data/track2"
 ENRICHED_DIR="outputs/enriched/track2"
+
+# ── Stage 0: pre-flight — verify the Stage 5 baseline drafts exist ────────────
+# These are checked at submit time (they are NOT produced by stages 2–4), so we
+# can fail fast here before queuing 14 GPU jobs whose evaluation would be skipped.
+echo "=== Stage 0: pre-flight check for test-set baseline drafts ==="
+shopt -s nullglob
+preflight_present=0
+preflight_missing=()
+for input_jsonl in "${TEST_DATA_DIR}"/*.jsonl; do
+  fname=$(basename "${input_jsonl}" .jsonl)
+  IFS='.' read -r -a parts <<< "${fname}"
+  if [[ ${#parts[@]} -ne 3 ]]; then
+    continue  # malformed names are reported again in Stage 5
+  fi
+  draft_jsonl="${ENRICHED_DIR}/${parts[0]}.${parts[1]}.${parts[2]}.baseline.Qwen3.5-2B.jsonl"
+  if [[ -f "${draft_jsonl}" ]]; then
+    preflight_present=$((preflight_present + 1))
+  else
+    preflight_missing+=("${draft_jsonl}")
+  fi
+done
+
+if [[ ${#preflight_missing[@]} -gt 0 ]]; then
+  echo "  MISSING ${#preflight_missing[@]} baseline draft(s) (present: ${preflight_present}):" >&2
+  for m in "${preflight_missing[@]}"; do echo "    - ${m}" >&2; done
+  echo "" >&2
+  echo "  These are produced by the Qwen3.5-2B Track 2 baseline run, not by this" >&2
+  echo "  pipeline. Generate them first:" >&2
+  echo "    1) bash scripts/slurm/submit_track2.sh Qwen/Qwen3.5-2B" >&2
+  echo "    2) (after those jobs finish) python scripts/data/compute_track2_metrics.py" >&2
+  if [[ ${preflight_present} -eq 0 ]]; then
+    echo "" >&2
+    echo "  No baseline drafts found at all — aborting before submitting any jobs." >&2
+    exit 1
+  fi
+  echo "" >&2
+  echo "  Continuing: the ${preflight_present} test file(s) with a draft will be" >&2
+  echo "  submitted in Stage 5; the missing ones above will be skipped." >&2
+fi
+echo "  Pre-flight: ${preflight_present} baseline draft(s) present."
 
 # ── Stage 1: generate inference inputs ───────────────────────────────────────
 echo "=== Stage 1: generating APE training inputs ==="
@@ -101,7 +152,8 @@ for input_jsonl in "${TEST_DATA_DIR}"/*.jsonl; do
 
   draft_jsonl="${ENRICHED_DIR}/${year}.${pair}.${mode}.baseline.Qwen3.5-2B.jsonl"
   if [[ ! -f "${draft_jsonl}" ]]; then
-    echo "  SKIP missing draft: ${draft_jsonl}" >&2
+    # Already surfaced and explained by the Stage 0 pre-flight above.
+    echo "  SKIP missing draft (see Stage 0): ${draft_jsonl}" >&2
     continue
   fi
 
