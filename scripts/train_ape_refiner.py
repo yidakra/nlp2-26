@@ -38,7 +38,12 @@ def format_terminology(terms: object) -> str:
     return str(terms)
 
 
-def build_example(row: dict, tokenizer) -> str:
+def build_example(row: dict, tokenizer) -> list:
+    """Return the chat ``messages`` (user instruction + assistant reference).
+
+    Tokenization and loss-masking happen later in
+    :func:`build_training_example`.
+    """
     direction = row["direction"]
     lang = LANG_INFO[direction]
     terms_str = format_terminology(row.get("terms", {}))
@@ -50,11 +55,90 @@ def build_example(row: dict, tokenizer) -> str:
         f"Draft translation: {row['draft']}\n"
         f"Terminology: {terms_str}\n\n"
     )
-    messages = [
+    return [
         {"role": "user", "content": user_content},
         {"role": "assistant", "content": row["reference"]},
     ]
-    return tokenizer.apply_chat_template(messages, tokenize=False)
+
+
+def build_training_example(messages, tokenizer, max_length):
+    """
+    Tokenize a ``user + assistant`` message pair and mask the prompt so the
+    training loss is computed **only** over the assistant/target tokens.
+
+    Fixes two bugs in the previous ``{"text": ...}`` pipeline:
+
+    * BUG E (completion-only loss): the prompt span (instruction + source +
+      draft + terminology, including the assistant generation header) gets label
+      ``-100`` so cross-entropy no longer trains the model to reproduce the
+      inputs.
+    * BUG F (never silently truncate the target): the reference target sits at
+      the end, and ``SFTConfig(max_length=...)`` truncates from the right.
+      Instead of clipping the target, we drop the example (returning ``None``)
+      when the *full* tokenized sequence exceeds ``max_length``.
+
+    Returns a dict with ``input_ids``/``attention_mask``/``labels`` lists, or
+    ``None`` if the example does not fit within ``max_length``.
+    """
+    prompt_ids = tokenizer.apply_chat_template(
+        messages[:-1], tokenize=True, add_generation_prompt=True,
+    )
+    full_ids = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=False,
+    )
+
+    prompt_len = 0
+    for a, b in zip(prompt_ids, full_ids):
+        if a != b:
+            break
+        prompt_len += 1
+
+    if len(full_ids) > max_length:
+        return None
+    if prompt_len >= len(full_ids):
+        return None
+
+    labels = [-100] * prompt_len + list(full_ids[prompt_len:])
+    attention_mask = [1] * len(full_ids)
+    return {
+        "input_ids": list(full_ids),
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
+
+
+class DataCollatorForCompletionLM:
+    """
+    Minimal padding collator for the pre-masked, pre-tokenized examples produced
+    by :func:`build_training_example`. Pads ``input_ids``/``attention_mask`` with
+    the pad token (and ``0`` attention) and ``labels`` with ``-100``.
+    """
+
+    def __init__(self, tokenizer):
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(tokenizer, "eos_token_id", None)
+        if pad_id is None:
+            pad_id = 0
+        self.pad_token_id = pad_id
+
+    def _pad_batch(self, features):
+        max_len = max(len(f["input_ids"]) for f in features)
+        input_ids, attention_mask, labels = [], [], []
+        for f in features:
+            pad = max_len - len(f["input_ids"])
+            input_ids.append(list(f["input_ids"]) + [self.pad_token_id] * pad)
+            attention_mask.append(list(f["attention_mask"]) + [0] * pad)
+            labels.append(list(f["labels"]) + [-100] * pad)
+        return input_ids, attention_mask, labels
+
+    def __call__(self, features):
+        input_ids, attention_mask, labels = self._pad_batch(features)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
 
 
 def main() -> None:
@@ -91,12 +175,24 @@ def main() -> None:
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    texts = [build_example(r, tokenizer) for r in records]
-    if len(texts) < 2:
-        raise ValueError("Need at least 2 training records to create train/val splits.")
-    n_val = min(max(1, int(len(texts) * args.val_fraction)), len(texts) - 1)
-    train_ds = Dataset.from_dict({"text": texts[n_val:]})
-    val_ds = Dataset.from_dict({"text": texts[:n_val]})
+    examples = []
+    dropped = 0
+    for r in records:
+        messages = build_example(r, tokenizer)
+        ex = build_training_example(messages, tokenizer, args.max_length)
+        if ex is None:
+            dropped += 1
+            continue
+        examples.append(ex)
+    if dropped:
+        print(f"Dropped {dropped}/{len(records)} records exceeding "
+              f"max_length={args.max_length} (reference target preserved intact, "
+              f"never truncated)")
+    if len(examples) < 2:
+        raise ValueError("Need at least 2 usable training records to create train/val splits.")
+    n_val = min(max(1, int(len(examples) * args.val_fraction)), len(examples) - 1)
+    train_ds = Dataset.from_list(examples[n_val:])
+    val_ds = Dataset.from_list(examples[:n_val])
     print(f"Train: {len(train_ds)}, Val: {len(val_ds)}")
 
     tracker = None
@@ -163,6 +259,7 @@ def main() -> None:
         train_dataset=train_ds,
         eval_dataset=val_ds,
         peft_config=lora_config,
+        data_collator=DataCollatorForCompletionLM(tokenizer),
     )
     trainer.train()
     trainer.save_model(str(args.output_dir))
