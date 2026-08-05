@@ -5,8 +5,12 @@
 #   1. Create inference inputs for training years (runs locally)
 #   2. Submit 10 Qwen3.5-2B draft jobs (training years)
 #   3. Submit make_training job (depends on all draft jobs)
-#   4. Submit APE refiner training job (depends on make_training)
-#   5. Submit 30 APE test-inference jobs (depends on training)
+#   4. Submit TWO APE refiner training jobs — one per direction (depends on
+#      make_training). The en→zh refiner is trained only on zh→en evaluation
+#      years and the zh→en refiner only on en→zh evaluation years, so no test
+#      document leaks into the matching refiner's training data.
+#   5. Submit 30 APE test-inference jobs (depends on training), applying the
+#      enzh adapter to enzh test files and the zhen adapter to zhen test files.
 #
 # PREREQUISITE (Stage 5):
 #   Stage 5's second pass post-edits a *test-set* baseline draft for every test
@@ -22,14 +26,19 @@
 # Usage (from repo root):
 #   bash scripts/slurm/submit_ape_pipeline.sh [adapter_output_dir]
 #
+# adapter_output_dir is a BASE path; two direction-specific adapters are written
+# next to it as <base>.enzh and <base>.zhen.
 # Default adapter_output_dir: /gpfs/home6/scur0421/outputs/ape_refiner
 
 set -euo pipefail
 
 ADAPTER_DIR="${1:-/gpfs/home6/scur0421/outputs/ape_refiner}"
+ADAPTER_ENZH="${ADAPTER_DIR}.enzh"
+ADAPTER_ZHEN="${ADAPTER_DIR}.zhen"
 INPUTS_DIR="outputs/ape_train/inputs"
 DRAFTS_DIR="outputs/ape_train/drafts"
-TRAINING_JSONL="outputs/ape_train/ape_training.jsonl"
+TRAINING_ENZH="outputs/ape_train/ape_training.enzh.jsonl"
+TRAINING_ZHEN="outputs/ape_train/ape_training.zhen.jsonl"
 TEST_DATA_DIR="test-data/track2"
 ENRICHED_DIR="outputs/enriched/track2"
 
@@ -126,15 +135,23 @@ python scripts/data/prepare_ape_data.py \
   --out-dir outputs/ape_train")
 echo "  make_training job: jid=${PREP_JID}"
 
-# ── Stage 4: submit APE training job ─────────────────────────────────────────
-echo "=== Stage 4: submitting APE training job ==="
-TRAIN_JID=$(sbatch --parsable \
+# ── Stage 4: submit TWO APE training jobs (one per direction) ─────────────────
+echo "=== Stage 4: submitting APE training jobs (enzh + zhen) ==="
+TRAIN_ENZH_JID=$(sbatch --parsable \
   --dependency="afterok:${PREP_JID}" \
-  --export=ALL,WANDB_PROJECT=nlp2-26,WANDB_RUN_GROUP=ape,CODECARBON_PROJECT_NAME=nlp2-26,CODECARBON_COUNTRY_ISO_CODE=NLD,CODECARBON_OUTPUT_DIR=outputs/codecarbon \
+  --export=ALL,WANDB_PROJECT=nlp2-26,WANDB_RUN_GROUP=ape-enzh,CODECARBON_PROJECT_NAME=nlp2-26,CODECARBON_COUNTRY_ISO_CODE=NLD,CODECARBON_OUTPUT_DIR=outputs/codecarbon \
   scripts/slurm/run_ape_train.slurm \
-  "${TRAINING_JSONL}" \
-  "${ADAPTER_DIR}")
-echo "  training job: jid=${TRAIN_JID}"
+  "${TRAINING_ENZH}" \
+  "${ADAPTER_ENZH}")
+echo "  enzh training job: jid=${TRAIN_ENZH_JID}"
+
+TRAIN_ZHEN_JID=$(sbatch --parsable \
+  --dependency="afterok:${PREP_JID}" \
+  --export=ALL,WANDB_PROJECT=nlp2-26,WANDB_RUN_GROUP=ape-zhen,CODECARBON_PROJECT_NAME=nlp2-26,CODECARBON_COUNTRY_ISO_CODE=NLD,CODECARBON_OUTPUT_DIR=outputs/codecarbon \
+  scripts/slurm/run_ape_train.slurm \
+  "${TRAINING_ZHEN}" \
+  "${ADAPTER_ZHEN}")
+echo "  zhen training job: jid=${TRAIN_ZHEN_JID}"
 
 # ── Stage 5: submit 30 APE test-inference jobs ───────────────────────────────
 echo "=== Stage 5: submitting APE test-inference jobs ==="
@@ -157,15 +174,23 @@ for input_jsonl in "${TEST_DATA_DIR}"/*.jsonl; do
     continue
   fi
 
+  # Route each test file to the refiner trained on the OPPOSITE-direction years,
+  # so the adapter applied here never saw this document at training time.
+  case "${pair}" in
+    enzh) adapter="${ADAPTER_ENZH}"; train_dep="${TRAIN_ENZH_JID}" ;;
+    zhen) adapter="${ADAPTER_ZHEN}"; train_dep="${TRAIN_ZHEN_JID}" ;;
+    *) echo "  SKIP unknown pair: ${pair}" >&2; continue ;;
+  esac
+
   jid=$(sbatch --parsable \
-    --dependency="afterok:${TRAIN_JID}" \
+    --dependency="afterok:${train_dep}" \
     --export=ALL,WANDB_PROJECT=nlp2-26,WANDB_RUN_GROUP=ape-infer-${pair}-${year}-${mode},CODECARBON_PROJECT_NAME=nlp2-26,CODECARBON_COUNTRY_ISO_CODE=NLD,CODECARBON_OUTPUT_DIR=outputs/codecarbon \
     scripts/slurm/run_ape_inference.slurm \
     "${input_jsonl}" \
     "${pair}" \
     "${draft_jsonl}" \
-    "${ADAPTER_DIR}")
-  echo "  infer: year=${year} pair=${pair} mode=${mode} jid=${jid}"
+    "${adapter}")
+  echo "  infer: year=${year} pair=${pair} mode=${mode} adapter=${adapter} jid=${jid}"
 done
 
 echo ""

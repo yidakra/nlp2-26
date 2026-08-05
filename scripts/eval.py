@@ -97,72 +97,308 @@ def _sentence_similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, a.lower(), b.lower()).ratio()
 
 
-def _align_sentences(mt_sents: list[str], ref_sents: list[str]) -> list[tuple[str, str]]:
-    """Align MT and reference sentences by content similarity, not position.
+def _align_src_to_ref(src_sents: list[str], ref_sents: list[str]) -> list[str]:
+    """Attach the correct source sentence to every reference sentence.
 
-    A monotonic DP maximises total matched similarity and may *skip* an MT or
-    reference sentence (small reward ``_ALIGN_MIN_SIM``) when no good counterpart
-    exists. This handles the dominant failure modes of document-level MT — a
-    reasoning preamble or an inserted/dropped sentence shifts nothing, because
-    the unmatched MT text is skipped rather than force-paired with the next
-    reference sentence (the bug in positional zipping). Merges/splits are
-    supported via 1:2 and 2:1 beads. Returns (mt_span, ref_span) pairs whose
-    similarity clears ``_ALIGN_MIN_SIM``.
+    The source and reference are faithful, order-preserving parallel human
+    translations, so they are aligned with a Gale & Church style length model
+    (character counts) rather than by content. A monotonic DP chooses 1:1, 1:2
+    and 2:1 beads plus insertions/deletions that minimise the deviation from the
+    global source/reference length ratio. Every reference sentence receives the
+    source text of its bead, so each scored XCOMET triple carries a *genuinely
+    parallel* source sentence that fits under XLM-R's 512-token limit -- instead
+    of the whole-document source (which the encoder truncated to 510 tokens and
+    then reused as the wrong, oversized source for every sentence).
+
+    Returns a list parallel to ``ref_sents``; entry ``i`` is the source span for
+    ``ref_sents[i]`` (``""`` when a reference sentence has no source counterpart).
     """
-    n, m = len(mt_sents), len(ref_sents)
-    if n == 0 or m == 0:
+    m, n = len(ref_sents), len(src_sents)
+    if m == 0:
         return []
+    if n == 0:
+        return [""] * m
 
-    neg = float("-inf")
-    # score[i][j] = best total reward aligning first i MT and j ref sentences.
-    score = [[neg] * (m + 1) for _ in range(n + 1)]
+    src_len = [len(s) for s in src_sents]
+    ref_len = [len(r) for r in ref_sents]
+    total_src = sum(src_len) or 1
+    total_ref = sum(ref_len) or 1
+    ratio = total_src / total_ref  # expected source chars per reference char
+    # Insertion/deletion penalty (source-character units) discourages dropping
+    # or inventing a bead unless the length evidence clearly demands it.
+    gap_penalty = 1.0 + 0.5 * ratio
+
+    def bead_cost(i: int, di: int, j: int, dj: int) -> float:
+        s = sum(src_len[i : i + di])
+        r = sum(ref_len[j : j + dj])
+        if dj == 0:  # extra source sentence with no reference (deletion)
+            return gap_penalty * (s + 1)
+        if di == 0:  # reference sentence with no source (insertion)
+            return gap_penalty * (r * ratio + 1)
+        return abs(s - r * ratio)
+
+    inf = float("inf")
+    dp = [[inf] * (m + 1) for _ in range(n + 1)]
     back: list[list[tuple[int, int] | None]] = [[None] * (m + 1) for _ in range(n + 1)]
-    score[0][0] = 0.0
+    dp[0][0] = 0.0
+    moves = ((1, 1), (1, 2), (2, 1), (1, 0), (0, 1))
     for i in range(n + 1):
         for j in range(m + 1):
-            cur = score[i][j]
-            if cur == neg:
+            cur = dp[i][j]
+            if cur == inf:
                 continue
-            # skip one MT sentence (e.g. a reasoning preamble or insertion)
-            if i < n and cur + _ALIGN_MIN_SIM > score[i + 1][j]:
-                score[i + 1][j] = cur + _ALIGN_MIN_SIM
-                back[i + 1][j] = (1, 0)
-            # skip one reference sentence (rare; MT dropped content)
-            if j < m and cur + _ALIGN_MIN_SIM > score[i][j + 1]:
-                score[i][j + 1] = cur + _ALIGN_MIN_SIM
-                back[i][j + 1] = (0, 1)
-            # 1:1, 1:2 (ref split), 2:1 (ref merged into one MT sentence)
-            candidates = []
-            if i + 1 <= n and j + 1 <= m:
-                candidates.append((1, 1))
-            if i + 1 <= n and j + 2 <= m:
-                candidates.append((1, 2))
-            if i + 2 <= n and j + 1 <= m:
-                candidates.append((2, 1))
-            for di, dj in candidates:
-                mt_span = " ".join(mt_sents[i : i + di])
-                ref_span = " ".join(ref_sents[j : j + dj])
-                gain = _sentence_similarity(mt_span, ref_span)
-                if cur + gain > score[i + di][j + dj]:
-                    score[i + di][j + dj] = cur + gain
-                    back[i + di][j + dj] = (di, dj)
+            for di, dj in moves:
+                ni, nj = i + di, j + dj
+                if ni > n or nj > m:
+                    continue
+                cand = cur + bead_cost(i, di, j, dj)
+                if cand < dp[ni][nj]:
+                    dp[ni][nj] = cand
+                    back[ni][nj] = (di, dj)
 
-    pairs: list[tuple[str, str]] = []
+    src_for_ref = [""] * m
     i, j = n, m
     while i > 0 or j > 0:
         step = back[i][j]
-        if step is None:  # safety: avoid an infinite loop on an unreachable cell
+        if step is None:  # safety: unreachable cell
+            break
+        di, dj = step
+        span = " ".join(s.strip() for s in src_sents[i - di : i]).strip()
+        for r in range(j - dj, j):
+            src_for_ref[r] = span
+        i -= di
+        j -= dj
+    return src_for_ref
+
+
+def _align_mt_to_ref(mt_sents: list[str], ref_sents: list[str]) -> list[str]:
+    """Attach the best-matching MT text to every reference sentence.
+
+    Unlike source/reference, the MT may reorder, omit or insert content, so it
+    is aligned by *content* similarity with a monotonic DP -- but the DP pivots
+    on the reference and emits exactly one entry per reference sentence. Real
+    1:1, 2:1 (two MT sentences merged) and 1:2 (one MT sentence split) beads are
+    scored by lexical similarity; unmatched MT sentences are skipped and
+    unmatched reference sentences receive ``mt=""``. Keeping the empty-MT entries
+    is what makes omissions *penalised* -- XCOMET scores an empty hypothesis low
+    -- instead of silently dropped, which previously inflated the score of failed
+    or partial translations by averaging only the few surviving pairs.
+
+    Returns a list parallel to ``ref_sents``; entry ``i`` is the MT text aligned
+    to ``ref_sents[i]`` (``""`` when the MT omits that reference sentence).
+    """
+    n, m = len(mt_sents), len(ref_sents)
+    if m == 0:
+        return []
+    if n == 0:
+        return [""] * m
+
+    neg = float("-inf")
+    # dp[i][j] = best reward aligning the first i MT and j reference sentences.
+    dp = [[neg] * (m + 1) for _ in range(n + 1)]
+    back: list[list[tuple[int, int] | None]] = [[None] * (m + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+    for i in range(n + 1):
+        for j in range(m + 1):
+            cur = dp[i][j]
+            if cur == neg:
+                continue
+            # skip one inserted MT sentence (reasoning preamble, hallucination)
+            if i < n and cur + _ALIGN_MIN_SIM > dp[i + 1][j]:
+                dp[i + 1][j] = cur + _ALIGN_MIN_SIM
+                back[i + 1][j] = (1, 0)
+            # reference omitted by the MT -> empty hypothesis, scored low later
+            if j < m and cur + _ALIGN_MIN_SIM > dp[i][j + 1]:
+                dp[i][j + 1] = cur + _ALIGN_MIN_SIM
+                back[i][j + 1] = (0, 1)
+            # 1:1, 2:1 (MT merged), 1:2 (MT split across two ref sentences)
+            beads = []
+            if i + 1 <= n and j + 1 <= m:
+                beads.append((1, 1))
+            if i + 2 <= n and j + 1 <= m:
+                beads.append((2, 1))
+            if i + 1 <= n and j + 2 <= m:
+                beads.append((1, 2))
+            for di, dj in beads:
+                mt_span = " ".join(mt_sents[i : i + di])
+                ref_span = " ".join(ref_sents[j : j + dj])
+                gain = _sentence_similarity(mt_span, ref_span)
+                if cur + gain > dp[i + di][j + dj]:
+                    dp[i + di][j + dj] = cur + gain
+                    back[i + di][j + dj] = (di, dj)
+
+    mt_for_ref = [""] * m
+    i, j = n, m
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step is None:  # safety: unreachable cell
             break
         di, dj = step
         if di and dj:  # a real match bead, not a skip
-            mt_span = " ".join(mt_sents[i - di : i]).strip()
-            ref_span = " ".join(ref_sents[j - dj : j]).strip()
-            if mt_span and ref_span and _sentence_similarity(mt_span, ref_span) >= _ALIGN_MIN_SIM:
-                pairs.append((mt_span, ref_span))
+            mt_span = " ".join(s.strip() for s in mt_sents[i - di : i]).strip()
+            ref_span = " ".join(ref_sents[j - dj : j])
+            if mt_span and _sentence_similarity(mt_span, ref_span) >= _ALIGN_MIN_SIM:
+                for r in range(j - dj, j):
+                    mt_for_ref[r] = mt_span
         i -= di
         j -= dj
-    pairs.reverse()
-    return pairs
+    return mt_for_ref
+
+
+def _flatten_term_values(value: object) -> list[str]:
+    """Flatten a terminology target into clean, individual variant strings.
+
+    Track 2 glossaries map a source term to a *list* of acceptable target
+    variants, e.g. ``{"signs": ["跡象"]}``. Rendering such a value with
+    ``str`` yields the Python list repr ``"['跡象']"`` (brackets and
+    quotes), which never substring-matches a candidate translation -- so
+    term-coverage scoring was a no-op and reranking always returned candidate 0.
+    Unwrapping the list makes each variant its own clean matcher/prompt string.
+    """
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in cast("list[object]", list(value)):
+            out.extend(_flatten_term_values(item))
+        return out
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _format_terminology(terminology: object) -> str:
+    if terminology is None:
+        return ""
+    if isinstance(terminology, dict):
+        term_dict = cast(dict[object, object], terminology)
+        if not term_dict:
+            return ""
+        entries: list[str] = []
+        for k, v in term_dict.items():
+            variants = _flatten_term_values(v)
+            # Show clean variants ("a, b"), never the Python list repr.
+            rendered = ", ".join(variants) if variants else str(v).strip()
+            entries.append(f"{k!s} -> {rendered}")
+        return "; ".join(entries)
+    if isinstance(terminology, list):
+        term_list = cast(list[object], terminology)
+        return "; ".join(str(x) for x in term_list if str(x).strip())
+    return str(terminology)
+
+
+def _extract_term_targets(terminology: object) -> list[str]:
+    if isinstance(terminology, dict):
+        term_dict = cast(dict[object, object], terminology)
+        targets: list[str] = []
+        for v in term_dict.values():
+            # Unwrap list-valued targets so each variant is its own matcher.
+            for variant in _flatten_term_values(v):
+                targets.append(variant.lower())
+        return targets
+
+    values: list[str] = []
+    if isinstance(terminology, list):
+        term_list = cast(list[object], terminology)
+        values = [str(x) for x in term_list]
+    elif terminology is not None:
+        values = str(terminology).replace(";", "\n").split("\n")
+
+    targets = []
+    for item in values:
+        text = item.strip()
+        if not text:
+            continue
+        if "->" in text:
+            text = text.split("->", 1)[1].strip()
+        targets.append(text.lower())
+    return targets
+
+
+def _build_term_matchers(term_targets: list[str]) -> list[tuple[str, "re.Pattern[str] | None"]]:
+    def use_ascii_token_boundary(text: str) -> bool:
+        return text.isascii() and any(ch.isalnum() or ch == "_" for ch in text)
+
+    matchers: list[tuple[str, re.Pattern[str] | None]] = []
+    for target in term_targets:
+        if not target:
+            continue
+        pattern: re.Pattern[str] | None = None
+        if use_ascii_token_boundary(target):
+            pattern = re.compile(
+                r"(?<![A-Za-z0-9_])" + re.escape(target) + r"(?![A-Za-z0-9_])",
+                flags=re.IGNORECASE,
+            )
+        matchers.append((target, pattern))
+    return matchers
+
+
+def _score_candidate(
+    candidate: str, term_matchers: list[tuple[str, "re.Pattern[str] | None"]]
+) -> int:
+    if not term_matchers:
+        return 0
+    score = 0
+    lower_candidate = candidate.lower()
+    for target, pattern in term_matchers:
+        # Boundary-aware matching for Latin-like terms; substring fallback for
+        # scripts/punctuation where word boundaries are unreliable (e.g. zh).
+        if pattern is not None:
+            matched = bool(pattern.search(candidate))
+        else:
+            matched = target in lower_candidate
+        if matched:
+            score += 1
+    return score
+
+
+def _build_prompt(
+    prompt_strategy: str,
+    lang: dict[str, str],
+    source: str,
+    terminology: str,
+    few_shot_block: str,
+    draft: str = "",
+) -> str:
+    if prompt_strategy == "ape":
+        return (
+            f"Post-edit the following machine translation from {lang['src_full']} to {lang['tgt_full']}, "
+            "respecting the given terminology. Output only the corrected translation.\n\n"
+            f"{few_shot_block}"
+            f"Source: {source}\n"
+            f"Draft translation: {draft}\n"
+            f"Terminology: {terminology}\n\n"
+        )
+    if prompt_strategy == "baseline":
+        # BUG D fix: baseline is a TRUE terminology-free control. It injects no
+        # terminology block and no terminology instruction for ANY input mode
+        # (proper/random/none), so it is a genuine ablation against the
+        # terminology-injecting strategies (strict/concise/ape) rather than a
+        # mere rewording of the same term-injecting prompt.
+        instruction = (
+            f"Translate the following sentence from {lang['src_full']} to {lang['tgt_full']}. "
+            "Output the translation and nothing else."
+        )
+        return f"{instruction}\n\n{few_shot_block}Source: {source}\n\n"
+    if prompt_strategy == "concise":
+        instruction = (
+            f"Translate from {lang['src_full']} to {lang['tgt_full']}. "
+            "Use the terminology when provided. Return only the translation."
+        )
+    elif prompt_strategy == "strict":
+        instruction = (
+            f"Translate from {lang['src_full']} to {lang['tgt_full']}. "
+            "Terminology constraints are mandatory and must be followed exactly when applicable. "
+            "Return only the translation text."
+        )
+    else:  # defensive default; PROMPT_STRATEGIES currently has no other member.
+        instruction = (
+            f"Translate the following sentence from {lang['src_full']} to {lang['tgt_full']}, "
+            "respecting the given terminology. Output the translation and nothing else."
+        )
+    return (
+        f"{instruction}\n\n"
+        f"{few_shot_block}"
+        f"Source: {source}\n"
+        f"Terminology: {terminology}\n\n"
+    )
 
 
 class Evaluator:
@@ -235,25 +471,52 @@ class Evaluator:
                 "error": model_output.metadata.error_spans,
             }
 
-        # Expand each document into sentence pairs, preserving doc boundaries.
+        # Expand each document into genuinely parallel (src, mt, ref) sentence
+        # triples -- one per reference sentence -- preserving doc boundaries.
+        #   * ref<->src: order-preserving length alignment attaches each
+        #     reference sentence's TRUE source sentence (not the whole document),
+        #     so every triple fits under XLM-R's 512-token limit.
+        #   * mt<->ref: content alignment pivoted on the reference. A reference
+        #     the MT omits keeps an empty hypothesis (mt="") so XCOMET scores it
+        #     low; omissions are penalised, not silently dropped.
         expanded: list[dict[str, str]] = []
         boundaries: list[tuple[int, int]] = []
         for row in data:
+            src_sents = self._split_sentences(row["src"])
             mt_sents = self._split_sentences(row["mt"])
             ref_sents = self._split_sentences(row["ref"])
-            # Align by Gale & Church length model instead of positional zipping,
-            # so inserted/dropped/merged sentences don't shift the pairing and
-            # the tail isn't silently truncated.
-            aligned = _align_sentences(mt_sents, ref_sents)
+            src_for_ref = _align_src_to_ref(src_sents, ref_sents)
+            # A reference sentence with no aligned source (a rare insertion)
+            # borrows the nearest aligned source span, so every triple keeps a
+            # genuine, sentence-sized source -- never the truncated/reused
+            # whole-document source the sentence alignment exists to eliminate.
+            if any(src_for_ref) and not all(src_for_ref):
+                last = ""
+                for k in range(len(src_for_ref)):
+                    if src_for_ref[k]:
+                        last = src_for_ref[k]
+                    else:
+                        src_for_ref[k] = last
+                nxt = ""
+                for k in range(len(src_for_ref) - 1, -1, -1):
+                    if src_for_ref[k]:
+                        nxt = src_for_ref[k]
+                    elif nxt:
+                        src_for_ref[k] = nxt
+            mt_for_ref = _align_mt_to_ref(mt_sents, ref_sents)
             if len(mt_sents) != len(ref_sents):
                 logging.warning(
-                    "Sentence count mismatch: mt=%d ref=%d; aligned into %d scored pair(s)",
-                    len(mt_sents), len(ref_sents), len(aligned),
+                    "Sentence count mismatch: src=%d mt=%d ref=%d; scoring %d reference triple(s)",
+                    len(src_sents), len(mt_sents), len(ref_sents), len(ref_sents),
                 )
             start = len(expanded)
-            for mt_span, ref_span in aligned:
-                expanded.append({"src": row["src"], "mt": mt_span, "ref": ref_span})
+            for r_idx, ref_sent in enumerate(ref_sents):
+                src_sent = src_for_ref[r_idx]
+                expanded.append({"src": src_sent, "mt": mt_for_ref[r_idx], "ref": ref_sent})
             boundaries.append((start, len(expanded)))
+
+        if not expanded:
+            return {"segment": [0.0 for _ in data], "system": 0.0, "error": []}
 
         model_output = model.predict(expanded, batch_size=batch_size, gpus=gpus)
         all_scores: list[float] = model_output.scores
@@ -265,7 +528,10 @@ class Evaluator:
             else:
                 doc_scores.append(0.0)
 
-        system_score: float = sum(doc_scores) / len(doc_scores) if doc_scores else 0.0
+        # System score is the mean over ALL reference-sentence triples (not a
+        # mean of per-document means): every omission contributes an empty-MT
+        # triple that drags the system score down.
+        system_score: float = sum(all_scores) / len(all_scores) if all_scores else 0.0
         error_spans = []
         if hasattr(model_output, "metadata") and hasattr(model_output.metadata, "error_spans"):
             error_spans = model_output.metadata.error_spans
@@ -319,23 +585,6 @@ class Evaluator:
         lang = LANG_INFO[src_tgt_pair]
         outputs: list[dict[str, str]] = []
 
-        def build_term_matchers(term_targets: list[str]) -> list[tuple[str, re.Pattern[str] | None]]:
-            def use_ascii_token_boundary(text: str) -> bool:
-                return text.isascii() and any(ch.isalnum() or ch == "_" for ch in text)
-
-            matchers: list[tuple[str, re.Pattern[str] | None]] = []
-            for target in term_targets:
-                if not target:
-                    continue
-                pattern: re.Pattern[str] | None = None
-                if use_ascii_token_boundary(target):
-                    pattern = re.compile(
-                        r"(?<![A-Za-z0-9_])" + re.escape(target) + r"(?![A-Za-z0-9_])",
-                        flags=re.IGNORECASE,
-                    )
-                matchers.append((target, pattern))
-            return matchers
-
         def filter_terminology_by_source(terminology: object, source: str) -> object:
             """Retain only terms whose source side appears in the source text.
 
@@ -353,7 +602,7 @@ class Evaluator:
             source_lower = source.lower()
             term_targets = [str(k).strip() for k in term_dict.keys() if str(k).strip()]
             matcher_map: dict[str, re.Pattern[str] | None] = {}
-            for matcher_target, pattern in build_term_matchers(term_targets):
+            for matcher_target, pattern in _build_term_matchers(term_targets):
                 if matcher_target not in matcher_map:
                     matcher_map[matcher_target] = pattern
 
@@ -372,41 +621,6 @@ class Evaluator:
 
             return filtered
 
-        def format_terminology(terminology: object) -> str:
-            if terminology is None:
-                return ""
-            if isinstance(terminology, dict):
-                term_dict = cast(dict[object, object], terminology)
-                if not term_dict:
-                    return ""
-                return "; ".join(f"{k!s} -> {v!s}" for k, v in term_dict.items())
-            if isinstance(terminology, list):
-                term_list = cast(list[object], terminology)
-                return "; ".join(str(x) for x in term_list if str(x).strip())
-            return str(terminology)
-
-        def extract_term_targets(terminology: object) -> list[str]:
-            if isinstance(terminology, dict):
-                term_dict = cast(dict[object, object], terminology)
-                return [str(v).strip().lower() for v in term_dict.values() if str(v).strip()]
-
-            values: list[str] = []
-            if isinstance(terminology, list):
-                term_list = cast(list[object], terminology)
-                values = [str(x) for x in term_list]
-            elif terminology is not None:
-                values = str(terminology).replace(";", "\n").split("\n")
-
-            targets: list[str] = []
-            for item in values:
-                text = item.strip()
-                if not text:
-                    continue
-                if "->" in text:
-                    text = text.split("->", 1)[1].strip()
-                targets.append(text.lower())
-            return targets
-
         def build_few_shot_block(rng: random.Random) -> str:
             if not few_shot_examples or few_shot_k <= 0:
                 return ""
@@ -422,7 +636,7 @@ class Evaluator:
             shots = rng.sample(usable, sample_size)
             lines = ["Examples:"]
             for idx, ex in enumerate(shots, start=1):
-                shot_terms = format_terminology(ex.get("terms", ""))
+                shot_terms = _format_terminology(ex.get("terms", ""))
                 lines.extend(
                     [
                         f"Example {idx} Source: {ex.get(lang['src'], '')}",
@@ -431,58 +645,6 @@ class Evaluator:
                     ]
                 )
             return "\n".join(lines) + "\n\n"
-
-        def build_prompt(source: str, terminology: str, few_shot_block: str, draft: str = "") -> str:
-            if prompt_strategy == "ape":
-                return (
-                    f"Post-edit the following machine translation from {lang['src_full']} to {lang['tgt_full']}, "
-                    "respecting the given terminology. Output only the corrected translation.\n\n"
-                    f"Source: {source}\n"
-                    f"Draft translation: {draft}\n"
-                    f"Terminology: {terminology}\n\n"
-                )
-            if prompt_strategy == "concise":
-                instruction = (
-                    f"Translate from {lang['src_full']} to {lang['tgt_full']}. "
-                    "Use the terminology when provided. Return only the translation."
-                )
-            elif prompt_strategy == "strict":
-                instruction = (
-                    f"Translate from {lang['src_full']} to {lang['tgt_full']}. "
-                    "Terminology constraints are mandatory and must be followed exactly when applicable. "
-                    "Return only the translation text."
-                )
-            else:
-                instruction = (
-                    f"Translate the following sentence from {lang['src_full']} to {lang['tgt_full']}, "
-                    "respecting the given terminology. Output the translation and nothing else."
-                )
-
-            return (
-                f"{instruction}\n\n"
-                f"{few_shot_block}"
-                f"Source: {source}\n"
-                f"Terminology: {terminology}\n\n"
-            )
-
-        def score_candidate(candidate: str, term_matchers: list[tuple[str, re.Pattern[str] | None]]) -> int:
-            if not term_matchers:
-                return 0
-            score = 0
-            lower_candidate = candidate.lower()
-
-            for target, pattern in term_matchers:
-                # Use boundary-aware matching for Latin-like terms and
-                # fallback to substring matching for scripts/punctuation where
-                # word boundaries are unreliable (e.g., Chinese terms).
-                if pattern is not None:
-                    matched = bool(pattern.search(candidate))
-                else:
-                    matched = target in lower_candidate
-
-                if matched:
-                    score += 1
-            return score
 
         for batch_start in range(0, len(inputs), batch_size):
             batch_inputs = inputs[batch_start : batch_start + batch_size]
@@ -496,16 +658,20 @@ class Evaluator:
                 target = entry.get(lang["tgt"], "")
                 raw_terminology = entry.get("terms", "")
                 filtered_terminology = filter_terminology_by_source(raw_terminology, source)
-                terminology = format_terminology(filtered_terminology)
+                terminology = _format_terminology(filtered_terminology)
                 rng = random.Random(seed + batch_start + row_idx)  # noqa: S311 - deterministic sampling, not crypto.
                 few_shot_block = build_few_shot_block(rng)
 
                 draft = entry.get("draft", "")
                 sources.append(source)
                 targets.append(target)
-                term_targets = extract_term_targets(raw_terminology)
-                term_matchers_batch.append(build_term_matchers(term_targets))
-                prompts.append(build_prompt(source, terminology, few_shot_block, draft))
+                # Rerank matchers must use the SAME source-filtered terminology
+                # that is injected into the prompt and reported by the metric --
+                # scoring against the full (1000+ entry) glossary would credit
+                # candidates for unrelated terms not present in this source.
+                term_targets = _extract_term_targets(filtered_terminology)
+                term_matchers_batch.append(_build_term_matchers(term_targets))
+                prompts.append(_build_prompt(prompt_strategy, lang, source, terminology, few_shot_block, draft))
 
             messages_list = [[{"role": "user", "content": prompt}] for prompt in prompts]
             thinking_kwargs: dict[str, Any] = {}
@@ -593,10 +759,21 @@ class Evaluator:
 
             for i in range(current_batch_size):
                 selected_mt = candidates_per_input[i][0]
+                # BUG C (metric circularity, intentional & documented): the
+                # term_coverage rerank objective below (_score_candidate =
+                # count of glossary target variants present) is THE SAME
+                # measure later reported as the term-coverage (TC) metric.
+                # Selecting the candidate that maximises term presence therefore
+                # directly optimises the reported TC number, so a TC gain from
+                # this reranker is NOT independent evidence of quality. Any TC
+                # result produced with rerank_strategy="term_coverage" MUST be
+                # read alongside the independent quality metrics (XCOMET / BLEU /
+                # ChrF); this is a reporting caveat, not a code defect, so no
+                # further code change is made here.
                 if rerank_strategy == "term_coverage" and len(candidates_per_input[i]) > 1:
                     best_idx = max(
                         range(len(candidates_per_input[i])),
-                        key=lambda idx: score_candidate(candidates_per_input[i][idx], term_matchers_batch[i]),
+                        key=lambda idx: _score_candidate(candidates_per_input[i][idx], term_matchers_batch[i]),
                     )
                     selected_mt = candidates_per_input[i][best_idx]
 

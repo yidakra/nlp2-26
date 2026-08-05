@@ -6,11 +6,22 @@ Phase 1 (make_inputs): Reads reference JSONL files and produces inference-ready
   inputs for the training years so Qwen3.5-2B can generate drafts on them.
 
 Phase 2 (make_training): Merges those drafts with reference translations into
-  APE training examples: (source, draft, terms, reference).
+  APE training examples: (source, draft, terms, reference). Two direction-
+  specific training files are emitted so each refiner can be trained
+  independently — matching the paper's two-refiner design.
 
 Cross-year split (no test-set leakage):
   en→zh refiner trains on zhen test years: 2016, 2018, 2020, 2022, 2024
+                and is evaluated on enzh test years: 2015, 2017, ..., 2023
   zh→en refiner trains on enzh test years: 2015, 2017, 2019, 2021, 2023
+                and is evaluated on zhen test years: 2016, 2018, ..., 2024
+
+Because the reference files are parallel (en+zh for the same document), a single
+combined refiner would see, in one direction's training example, the exact text
+that is the gold reference for the *other* direction of the same year — full
+leakage. Emitting one training file per direction, each drawn only from the
+opposite-direction evaluation years, guarantees that no document scored at test
+time for a given direction is ever in that direction's refiner training set.
 """
 
 import argparse
@@ -56,14 +67,23 @@ def make_inputs(out_dir: Path) -> None:
 
 
 def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
-    """Combine draft outputs with references into APE training JSONL."""
+    """Combine draft outputs with references into per-direction APE training JSONL.
+
+    Emits two files, one per refiner:
+      - ape_training.enzh.jsonl  (en→zh refiner; drawn from ENZH_TRAIN_YEARS)
+      - ape_training.zhen.jsonl  (zh→en refiner; drawn from ZHEN_TRAIN_YEARS)
+
+    The two training sets are disjoint from the corresponding test partitions, so
+    there is no train/test leakage (see module docstring).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    records: list[dict] = []
+    records_by_direction: dict[str, list[dict]] = {"enzh": [], "zhen": []}
 
     for direction, years, src_key, ref_key in [
         ("enzh", ENZH_TRAIN_YEARS, "en", "zh"),
         ("zhen", ZHEN_TRAIN_YEARS, "zh", "en"),
     ]:
+        records = records_by_direction[direction]
         for year in years:
             inp_path = inputs_dir / f"{year}.{direction}.proper.jsonl"
             draft_path = drafts_dir / f"{year}.{direction}.proper.Qwen3.5-2B.jsonl"
@@ -90,11 +110,35 @@ def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
                 # up with the input/reference source so we never silently train
                 # on a (draft, reference) pair from different documents.
                 draft_src = draft_row.get("src", draft_row.get(src_key))
-                if draft_src is not None and _norm(draft_src) != _norm(src):
+                if draft_src is None:
+                    raise ValueError(
+                        f"Source misalignment in {year}.{direction} row {i}: "
+                        f"draft row has no source field, so it cannot be verified "
+                        f"against the input. Draft file is malformed or out of sync."
+                    )
+                if _norm(draft_src) != _norm(src):
                     raise ValueError(
                         f"Source misalignment in {year}.{direction} row {i}: "
                         f"draft source does not match input/reference source. "
                         f"Draft and reference files are out of sync."
+                    )
+                # The reference file is parallel, so it also carries the source
+                # text (src_key). Verify it lines up too, so the (draft, ref)
+                # pair is guaranteed to come from the same document even if the
+                # reference file was reordered or regenerated out of sync.
+                ref_src = ref_row.get(src_key)
+                if ref_src is None:
+                    raise ValueError(
+                        f"Source misalignment in {year}.{direction} row {i}: "
+                        f"reference row has no '{src_key}' source field, so the "
+                        f"(draft, reference) pair cannot be verified as same-document. "
+                        f"Reference file is malformed or out of sync."
+                    )
+                if _norm(ref_src) != _norm(src):
+                    raise ValueError(
+                        f"Source misalignment in {year}.{direction} row {i}: "
+                        f"reference source does not match input source. "
+                        f"Input and reference files are out of sync."
                     )
                 records.append({
                     "source": src,
@@ -105,11 +149,15 @@ def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
                 })
             print(f"{direction} {year}: added {len(inputs)} records")
 
-    out = out_dir / "ape_training.jsonl"
-    with out.open("w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    print(f"\nTotal APE training records: {len(records)} → {out}")
+    total = 0
+    for direction, records in records_by_direction.items():
+        out = out_dir / f"ape_training.{direction}.jsonl"
+        with out.open("w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        total += len(records)
+        print(f"{direction} refiner training records: {len(records)} → {out}")
+    print(f"\nTotal APE training records: {total}")
 
 
 def main() -> None:

@@ -23,7 +23,7 @@ import numpy as np
 from pycccedict.cccedict import CcCedict
 import torch
 import datasets
-from transformers import AutoTokenizer, AutoModelForCausalLM, TrainerCallback
+from transformers import AutoTokenizer, AutoModelForCausalLM
 from peft import LoraConfig, PeftModel
 from trl import SFTTrainer, SFTConfig
 from tqdm import tqdm
@@ -279,8 +279,10 @@ def build_all_chunks(dataset, alignments, tokenizer, max_tokens, target_chunk_to
 
 def format_chunk(chunk, rng, tokenizer):
     """
-    Apply random augmentation to a chunk, apply chat template,
-    and return a single formatted text string.
+    Apply random augmentation to a chunk and return the chat ``messages`` list
+    (a user turn holding the instruction/source/terminology and an assistant
+    turn holding the target translation). Tokenization and loss-masking happen
+    later in :func:`build_training_example`.
     """
     is_zh_to_en = rng.random() < 0.5
     base_terms = chunk['terms']
@@ -318,21 +320,118 @@ def format_chunk(chunk, rng, tokenizer):
         {"role": "user", "content": prompt},
         {"role": "assistant", "content": target},
     ]
-
-    text = tokenizer.apply_chat_template(messages, tokenize=False)
-    return {"text": text}
+    return messages
 
 
-def materialize_dataset(chunks, tokenizer, epoch_seed=0):
+def build_training_example(messages, tokenizer, max_length):
     """
-    Apply augmentation to all chunks and return a HuggingFace Dataset.
+    Tokenize a ``user + assistant`` message pair and mask the prompt so the
+    training loss is computed **only** over the assistant/target tokens.
+
+    Fixes two bugs in the previous ``{"text": ...}`` pipeline:
+
+    * BUG E (completion-only loss): the prompt span (instruction + source +
+      terminology, including the assistant generation header) gets label
+      ``-100`` so cross-entropy no longer trains the model to reproduce the
+      source and term list.
+    * BUG F (never silently truncate the target): the target sits at the end of
+      the sequence, and ``SFTConfig(max_length=...)`` truncates from the right.
+      Instead of clipping the target, we drop the example (returning ``None``)
+      when the *full* tokenized sequence exceeds ``max_length``. The caller
+      counts and logs how many are dropped.
+
+    Returns a dict with ``input_ids``/``attention_mask``/``labels`` lists, or
+    ``None`` if the example does not fit within ``max_length``.
+    """
+    prompt_ids = tokenizer.apply_chat_template(
+        messages[:-1], tokenize=True, add_generation_prompt=True,
+    )
+    full_ids = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=False,
+    )
+
+    # The generation prompt must be an EXACT prefix of the full tokenized
+    # sequence. A longest-common-prefix fallback would, on any divergence,
+    # leave prompt tokens after the divergence point supervised (loss on the
+    # source/terminology). If the chat template does not tokenize the prompt as
+    # a clean prefix of the full conversation, drop the example instead.
+    prompt_len = len(prompt_ids)
+    if list(full_ids[:prompt_len]) != list(prompt_ids):
+        return None
+
+    # BUG F: drop rather than right-truncate (which would eat the target).
+    if len(full_ids) > max_length:
+        return None
+    # Degenerate example with no target tokens after the prompt -> skip.
+    if prompt_len >= len(full_ids):
+        return None
+
+    labels = [-100] * prompt_len + list(full_ids[prompt_len:])
+    attention_mask = [1] * len(full_ids)
+    return {
+        "input_ids": list(full_ids),
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
+
+
+class DataCollatorForCompletionLM:
+    """
+    Minimal padding collator for the pre-masked, pre-tokenized examples produced
+    by :func:`build_training_example`. Pads ``input_ids``/``attention_mask`` with
+    the pad token (and ``0`` attention) and ``labels`` with ``-100`` so masked
+    prompt/target-padding positions are ignored by the loss.
+    """
+
+    def __init__(self, tokenizer):
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(tokenizer, "eos_token_id", None)
+        if pad_id is None:
+            pad_id = 0
+        self.pad_token_id = pad_id
+
+    def _pad_batch(self, features):
+        max_len = max(len(f["input_ids"]) for f in features)
+        input_ids, attention_mask, labels = [], [], []
+        for f in features:
+            pad = max_len - len(f["input_ids"])
+            input_ids.append(list(f["input_ids"]) + [self.pad_token_id] * pad)
+            attention_mask.append(list(f["attention_mask"]) + [0] * pad)
+            labels.append(list(f["labels"]) + [-100] * pad)
+        return input_ids, attention_mask, labels
+
+    def __call__(self, features):
+        input_ids, attention_mask, labels = self._pad_batch(features)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+
+
+def materialize_dataset(chunks, tokenizer, max_length, epoch_seed=0):
+    """
+    Apply augmentation to all chunks, tokenize with completion-only masking, and
+    return a HuggingFace Dataset of ``input_ids``/``attention_mask``/``labels``.
+    Examples whose full tokenized length exceeds ``max_length`` are dropped
+    (counted) rather than having their target silently truncated (BUG F).
     Different epoch_seed -> different augmentation choices.
     """
     records = []
+    dropped = 0
     for i, chunk in enumerate(chunks):
         rng = random.Random(epoch_seed * 100_000 + i)
-        record = format_chunk(chunk, rng, tokenizer)
-        records.append(record)
+        messages = format_chunk(chunk, rng, tokenizer)
+        example = build_training_example(messages, tokenizer, max_length)
+        if example is None:
+            dropped += 1
+            continue
+        records.append(example)
+    if dropped:
+        print(f"[materialize_dataset] Dropped {dropped}/{len(chunks)} examples "
+              f"exceeding max_length={max_length} (target preserved intact, "
+              f"never truncated)")
     return datasets.Dataset.from_list(records)
 
 
@@ -340,26 +439,15 @@ def materialize_dataset(chunks, tokenizer, epoch_seed=0):
 # Callback: re-augment the training set each epoch
 # ---------------------------------------------------------------------------
 
-class EpochReaugmentCallback(TrainerCallback):
-    """
-    At the start of each epoch, re-materialize the training dataset with
-    a new random seed so augmentation (direction, term visibility) varies.
-    """
-
-    def __init__(self, chunks, tokenizer):
-        self.chunks = chunks
-        self.tokenizer = tokenizer
-
-    def on_epoch_begin(self, args, state, control, **kwargs):
-        epoch = int(state.epoch)
-        if epoch == 0:
-            return  # epoch 0 was already materialized in main()
-
-        print(f"[EpochReaugmentCallback] Re-augmenting training data for epoch {epoch}")
-        trainer = kwargs.get("trainer")
-        if trainer is not None:
-            new_dataset = materialize_dataset(self.chunks, self.tokenizer, epoch_seed=epoch)
-            trainer.train_dataset = new_dataset
+# NOTE: per-epoch re-augmentation was removed. The previous
+# EpochReaugmentCallback reassigned `trainer.train_dataset` from
+# `on_epoch_begin`, but HF Trainer builds the train dataloader ONCE at the start
+# of `train()` (map-style datasets are not rebuilt mid-run), and it relied on the
+# unstable `kwargs["trainer"]` handle -- so it silently never re-augmented.
+# Rather than ship a misleading no-op, the training set is materialized once with
+# a fixed augmentation seed. To vary augmentation across epochs safely, switch to
+# an IterableDataset (re-augmenting per __iter__) or override
+# Trainer.get_train_dataloader; either warrants its own change + regression test.
 
 
 # ---------------------------------------------------------------------------
@@ -510,9 +598,11 @@ def main():
             term_counts.append(len(chunk['terms']))
             # Estimate full formatted example token count
             rng = random.Random(42)
-            record = format_chunk(chunk, rng, tokenizer)
-            full_len = estimate_tokens(tokenizer, record["text"])
-            full_lengths.append(full_len)
+            messages = format_chunk(chunk, rng, tokenizer)
+            full_ids = tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=False,
+            )
+            full_lengths.append(len(full_ids))
 
         src_tgt_lengths = np.array(src_tgt_lengths)
         full_lengths = np.array(full_lengths)
@@ -550,7 +640,8 @@ def main():
         print(f"{'='*60}\n")
 
         if over_limit > 0:
-            print(f"  WARNING: {over_limit} chunks exceed max_length and WILL be truncated!")
+            print(f"  WARNING: {over_limit} chunks exceed max_length and WILL be "
+                  f"DROPPED (target preserved intact, never truncated)!")
             print(f"  Consider reducing --target_chunk_tokens (currently produces "
                   f"p95={np.percentile(full_lengths, 95):,.0f} tokens)\n")
 
@@ -574,8 +665,23 @@ def main():
     # ------------------------------------------------------------------
     # Materialize into HF Datasets (epoch 0)
     # ------------------------------------------------------------------
-    train_dataset = materialize_dataset(train_chunks, tokenizer, epoch_seed=0)
-    val_dataset = materialize_dataset(val_chunks, tokenizer, epoch_seed=999)  # fixed seed for eval
+    train_dataset = materialize_dataset(train_chunks, tokenizer, args.max_length, epoch_seed=0)
+    val_dataset = materialize_dataset(val_chunks, tokenizer, args.max_length, epoch_seed=999)  # fixed seed for eval
+
+    # Fail loudly if masking/length filtering left a split empty (e.g. every
+    # example exceeded max_length) -- training on an empty split silently
+    # produces a model with no supervision.
+    if len(train_dataset) == 0:
+        raise ValueError(
+            f"Training split is empty after tokenization/length filtering: "
+            f"{len(train_chunks)} chunk(s) in, 0 retained. All examples likely "
+            f"exceed max_length={args.max_length}."
+        )
+    if len(val_dataset) == 0:
+        raise ValueError(
+            f"Validation split is empty after tokenization/length filtering: "
+            f"{len(val_chunks)} chunk(s) in, 0 retained (max_length={args.max_length})."
+        )
 
     # ------------------------------------------------------------------
     # Training config
@@ -625,8 +731,10 @@ def main():
         bf16=True,
         warmup_ratio=0.1,
         gradient_checkpointing=True,
-        completion_only_loss=True,
-        packing=True
+        # Loss masking + length handling are done up-front in
+        # build_training_example (input_ids/labels) with a dedicated collator,
+        # so TRL's own completion-only / packing paths are disabled here.
+        packing=False,
     )
 
 
@@ -655,7 +763,7 @@ def main():
         train_dataset=train_dataset,
         eval_dataset=val_dataset,
         peft_config=lora_config,
-        callbacks=[EpochReaugmentCallback(train_chunks, tokenizer)],
+        data_collator=DataCollatorForCompletionLM(tokenizer),
     )
     print(f"Model dtype: {model.dtype}")
     print(f"Gradient checkpointing: {model.is_gradient_checkpointing}")
