@@ -105,6 +105,16 @@ def test_two_training_files_produced(prepared):
     assert zhen.exists(), "zh->en refiner training file missing"
     # The old single combined file must NOT be the output any more.
     assert not (out_dir / "ape_training.jsonl").exists()
+    # Guard against silently-empty outputs: each file must hold one record per
+    # configured training year (otherwise the leakage test below is vacuous).
+    enzh_records = mod.load_jsonl(enzh)
+    zhen_records = mod.load_jsonl(zhen)
+    assert len(enzh_records) == len(ENZH_TRAIN), (
+        f"en->zh refiner file has {len(enzh_records)} records, expected {len(ENZH_TRAIN)}"
+    )
+    assert len(zhen_records) == len(ZHEN_TRAIN), (
+        f"zh->en refiner file has {len(zhen_records)} records, expected {len(ZHEN_TRAIN)}"
+    )
 
 
 def test_no_leakage_between_train_and_test(prepared):
@@ -119,6 +129,9 @@ def test_no_leakage_between_train_and_test(prepared):
 
     enzh_train_text = _all_text(enzh_records)
     zhen_train_text = _all_text(zhen_records)
+    # Non-empty, or the disjointness assertions below would hold vacuously.
+    assert enzh_train_text, "en->zh refiner training text is empty"
+    assert zhen_train_text, "zh->en refiner training text is empty"
 
     # Test partition: the enzh refiner is evaluated on odd years (ZHEN_TRAIN),
     # the zhen refiner on even years (ENZH_TRAIN). Collect every text that a

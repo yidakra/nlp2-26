@@ -76,10 +76,10 @@ def test_prompt_span_is_fully_masked(tok, build):
 
     # Every prompt/source/terminology token (incl. the assistant header) is -100.
     assert ex["labels"][:prompt_len] == [-100] * prompt_len
-    assert all(l == -100 for l in ex["labels"][:prompt_len])
+    assert all(label == -100 for label in ex["labels"][:prompt_len])
 
     # Only the target tokens carry labels, and they equal the raw input ids.
-    assert all(l != -100 for l in ex["labels"][prompt_len:])
+    assert all(label != -100 for label in ex["labels"][prompt_len:])
     assert ex["labels"][prompt_len:] == ex["input_ids"][prompt_len:]
 
     # Exactly the target text (+ trailing IM_END) is supervised, nothing else.
@@ -94,7 +94,7 @@ def test_source_tokens_never_supervised(tok, build):
     ex = build(messages, tok, max_length=10_000)
     source_ids = set(tok._encode("ZZZZZ unique source ZZZZZ"))
     supervised_positions = [
-        i for i, l in enumerate(ex["labels"]) if l != -100
+        i for i, label in enumerate(ex["labels"]) if label != -100
     ]
     supervised_ids = {ex["input_ids"][i] for i in supervised_positions}
     assert source_ids.isdisjoint(supervised_ids)
@@ -129,7 +129,7 @@ def test_target_survives_intact_when_it_fits(tok, build):
     target_ids = tok._encode(target) + [IM_END]
     assert ex["labels"][-len(target_ids):] == target_ids
     # No label id is missing: supervised label count == target token count.
-    assert sum(1 for l in ex["labels"] if l != -100) == len(target_ids)
+    assert sum(1 for label in ex["labels"] if label != -100) == len(target_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -182,3 +182,26 @@ def test_collator_pads_and_masks(tok, Collator):
     assert ids[1] == [8, 9, tok.pad_token_id]      # padded with pad id
     assert attn[1] == [1, 1, 0]                     # padding not attended
     assert labels[1] == [-100, 9, -100]            # padding label ignored
+
+
+# ---------------------------------------------------------------------------
+# BUG #6 (CodeRabbit) — the generation prompt must be an EXACT prefix; a
+# divergent chat template must drop the example, never mask by longest common
+# prefix (which would leave post-divergence prompt tokens supervised).
+# ---------------------------------------------------------------------------
+
+class DivergentTokenizer(FakeTokenizer):
+    """Generation prompt appends a sentinel absent from the full sequence, so
+    ``prompt_ids`` is NOT a prefix of the full tokenization."""
+
+    def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False):
+        ids = super().apply_chat_template(messages, tokenize=tokenize, add_generation_prompt=False)
+        if add_generation_prompt:
+            ids = ids + [IM_START, ROLE["assistant"], 777]  # 777 never appears in the full seq
+        return ids
+
+
+@pytest.mark.parametrize("build", [term_aware.build_training_example, ape.build_training_example])
+def test_divergent_generation_prompt_is_dropped(build):
+    ex = build(_messages(), DivergentTokenizer(), max_length=10_000)
+    assert ex is None  # not an exact prefix -> dropped, never mis-masked

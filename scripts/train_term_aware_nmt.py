@@ -23,7 +23,7 @@ import numpy as np
 from pycccedict.cccedict import CcCedict
 import torch
 import datasets
-from transformers import AutoTokenizer, AutoModelForCausalLM, TrainerCallback
+from transformers import AutoTokenizer, AutoModelForCausalLM
 from peft import LoraConfig, PeftModel
 from trl import SFTTrainer, SFTConfig
 from tqdm import tqdm
@@ -350,14 +350,14 @@ def build_training_example(messages, tokenizer, max_length):
         messages, tokenize=True, add_generation_prompt=False,
     )
 
-    # The prompt should be a strict prefix of the full sequence; if the chat
-    # template diverges, fall back to the longest common prefix so we never
-    # accidentally unmask prompt tokens or mask target tokens.
-    prompt_len = 0
-    for a, b in zip(prompt_ids, full_ids):
-        if a != b:
-            break
-        prompt_len += 1
+    # The generation prompt must be an EXACT prefix of the full tokenized
+    # sequence. A longest-common-prefix fallback would, on any divergence,
+    # leave prompt tokens after the divergence point supervised (loss on the
+    # source/terminology). If the chat template does not tokenize the prompt as
+    # a clean prefix of the full conversation, drop the example instead.
+    prompt_len = len(prompt_ids)
+    if list(full_ids[:prompt_len]) != list(prompt_ids):
+        return None
 
     # BUG F: drop rather than right-truncate (which would eat the target).
     if len(full_ids) > max_length:
@@ -439,29 +439,15 @@ def materialize_dataset(chunks, tokenizer, max_length, epoch_seed=0):
 # Callback: re-augment the training set each epoch
 # ---------------------------------------------------------------------------
 
-class EpochReaugmentCallback(TrainerCallback):
-    """
-    At the start of each epoch, re-materialize the training dataset with
-    a new random seed so augmentation (direction, term visibility) varies.
-    """
-
-    def __init__(self, chunks, tokenizer, max_length):
-        self.chunks = chunks
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-
-    def on_epoch_begin(self, args, state, control, **kwargs):
-        epoch = int(state.epoch)
-        if epoch == 0:
-            return  # epoch 0 was already materialized in main()
-
-        print(f"[EpochReaugmentCallback] Re-augmenting training data for epoch {epoch}")
-        trainer = kwargs.get("trainer")
-        if trainer is not None:
-            new_dataset = materialize_dataset(
-                self.chunks, self.tokenizer, self.max_length, epoch_seed=epoch,
-            )
-            trainer.train_dataset = new_dataset
+# NOTE: per-epoch re-augmentation was removed. The previous
+# EpochReaugmentCallback reassigned `trainer.train_dataset` from
+# `on_epoch_begin`, but HF Trainer builds the train dataloader ONCE at the start
+# of `train()` (map-style datasets are not rebuilt mid-run), and it relied on the
+# unstable `kwargs["trainer"]` handle -- so it silently never re-augmented.
+# Rather than ship a misleading no-op, the training set is materialized once with
+# a fixed augmentation seed. To vary augmentation across epochs safely, switch to
+# an IterableDataset (re-augmenting per __iter__) or override
+# Trainer.get_train_dataloader; either warrants its own change + regression test.
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +668,21 @@ def main():
     train_dataset = materialize_dataset(train_chunks, tokenizer, args.max_length, epoch_seed=0)
     val_dataset = materialize_dataset(val_chunks, tokenizer, args.max_length, epoch_seed=999)  # fixed seed for eval
 
+    # Fail loudly if masking/length filtering left a split empty (e.g. every
+    # example exceeded max_length) -- training on an empty split silently
+    # produces a model with no supervision.
+    if len(train_dataset) == 0:
+        raise ValueError(
+            f"Training split is empty after tokenization/length filtering: "
+            f"{len(train_chunks)} chunk(s) in, 0 retained. All examples likely "
+            f"exceed max_length={args.max_length}."
+        )
+    if len(val_dataset) == 0:
+        raise ValueError(
+            f"Validation split is empty after tokenization/length filtering: "
+            f"{len(val_chunks)} chunk(s) in, 0 retained (max_length={args.max_length})."
+        )
+
     # ------------------------------------------------------------------
     # Training config
     # ------------------------------------------------------------------
@@ -763,7 +764,6 @@ def main():
         eval_dataset=val_dataset,
         peft_config=lora_config,
         data_collator=DataCollatorForCompletionLM(tokenizer),
-        callbacks=[EpochReaugmentCallback(train_chunks, tokenizer, args.max_length)],
     )
     print(f"Model dtype: {model.dtype}")
     print(f"Gradient checkpointing: {model.is_gradient_checkpointing}")

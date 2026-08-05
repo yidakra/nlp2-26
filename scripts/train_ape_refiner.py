@@ -87,11 +87,12 @@ def build_training_example(messages, tokenizer, max_length):
         messages, tokenize=True, add_generation_prompt=False,
     )
 
-    prompt_len = 0
-    for a, b in zip(prompt_ids, full_ids):
-        if a != b:
-            break
-        prompt_len += 1
+    # The generation prompt must be an EXACT prefix of the full sequence; a
+    # longest-common-prefix fallback would leave prompt tokens after any
+    # divergence supervised. Drop examples whose prompt is not a clean prefix.
+    prompt_len = len(prompt_ids)
+    if list(full_ids[:prompt_len]) != list(prompt_ids):
+        return None
 
     if len(full_ids) > max_length:
         return None

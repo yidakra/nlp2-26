@@ -361,6 +361,7 @@ def _build_prompt(
         return (
             f"Post-edit the following machine translation from {lang['src_full']} to {lang['tgt_full']}, "
             "respecting the given terminology. Output only the corrected translation.\n\n"
+            f"{few_shot_block}"
             f"Source: {source}\n"
             f"Draft translation: {draft}\n"
             f"Terminology: {terminology}\n\n"
@@ -485,6 +486,23 @@ class Evaluator:
             mt_sents = self._split_sentences(row["mt"])
             ref_sents = self._split_sentences(row["ref"])
             src_for_ref = _align_src_to_ref(src_sents, ref_sents)
+            # A reference sentence with no aligned source (a rare insertion)
+            # borrows the nearest aligned source span, so every triple keeps a
+            # genuine, sentence-sized source -- never the truncated/reused
+            # whole-document source the sentence alignment exists to eliminate.
+            if any(src_for_ref) and not all(src_for_ref):
+                last = ""
+                for k in range(len(src_for_ref)):
+                    if src_for_ref[k]:
+                        last = src_for_ref[k]
+                    else:
+                        src_for_ref[k] = last
+                nxt = ""
+                for k in range(len(src_for_ref) - 1, -1, -1):
+                    if src_for_ref[k]:
+                        nxt = src_for_ref[k]
+                    elif nxt:
+                        src_for_ref[k] = nxt
             mt_for_ref = _align_mt_to_ref(mt_sents, ref_sents)
             if len(mt_sents) != len(ref_sents):
                 logging.warning(
@@ -493,11 +511,6 @@ class Evaluator:
                 )
             start = len(expanded)
             for r_idx, ref_sent in enumerate(ref_sents):
-                # A reference sentence with no aligned source counterpart (a
-                # rare insertion) gets an empty source, NOT the whole document:
-                # reusing the full-document source would reintroduce the
-                # 510-token truncation and cross-sentence mispairing that this
-                # sentence-level alignment exists to eliminate.
                 src_sent = src_for_ref[r_idx]
                 expanded.append({"src": src_sent, "mt": mt_for_ref[r_idx], "ref": ref_sent})
             boundaries.append((start, len(expanded)))
@@ -652,7 +665,11 @@ class Evaluator:
                 draft = entry.get("draft", "")
                 sources.append(source)
                 targets.append(target)
-                term_targets = _extract_term_targets(raw_terminology)
+                # Rerank matchers must use the SAME source-filtered terminology
+                # that is injected into the prompt and reported by the metric --
+                # scoring against the full (1000+ entry) glossary would credit
+                # candidates for unrelated terms not present in this source.
+                term_targets = _extract_term_targets(filtered_terminology)
                 term_matchers_batch.append(_build_term_matchers(term_targets))
                 prompts.append(_build_prompt(prompt_strategy, lang, source, terminology, few_shot_block, draft))
 
