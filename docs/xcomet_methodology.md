@@ -10,7 +10,9 @@ sentence**, and scores those:
   model (`_align_src_to_ref`). Because the source and reference are faithful
   parallel human translations, sentence order is preserved, so each reference
   sentence is attached to its *true* source sentence — never the truncated,
-  reused whole-document source.
+  reused whole-document source. A reference sentence with no aligned source
+  counterpart (a rare insertion) is given an empty source rather than falling
+  back to the whole document.
 - **mt ↔ ref** are aligned by content similarity, pivoted on the reference
   (`_align_mt_to_ref`): exactly one entry per reference sentence. A reference
   sentence the MT omits keeps an empty hypothesis (`mt=""`), which XCOMET scores

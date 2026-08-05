@@ -110,7 +110,13 @@ def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
                 # up with the input/reference source so we never silently train
                 # on a (draft, reference) pair from different documents.
                 draft_src = draft_row.get("src", draft_row.get(src_key))
-                if draft_src is not None and _norm(draft_src) != _norm(src):
+                if draft_src is None:
+                    raise ValueError(
+                        f"Source misalignment in {year}.{direction} row {i}: "
+                        f"draft row has no source field, so it cannot be verified "
+                        f"against the input. Draft file is malformed or out of sync."
+                    )
+                if _norm(draft_src) != _norm(src):
                     raise ValueError(
                         f"Source misalignment in {year}.{direction} row {i}: "
                         f"draft source does not match input/reference source. "
@@ -121,7 +127,14 @@ def make_training(inputs_dir: Path, drafts_dir: Path, out_dir: Path) -> None:
                 # pair is guaranteed to come from the same document even if the
                 # reference file was reordered or regenerated out of sync.
                 ref_src = ref_row.get(src_key)
-                if ref_src is not None and _norm(ref_src) != _norm(src):
+                if ref_src is None:
+                    raise ValueError(
+                        f"Source misalignment in {year}.{direction} row {i}: "
+                        f"reference row has no '{src_key}' source field, so the "
+                        f"(draft, reference) pair cannot be verified as same-document. "
+                        f"Reference file is malformed or out of sync."
+                    )
+                if _norm(ref_src) != _norm(src):
                     raise ValueError(
                         f"Source misalignment in {year}.{direction} row {i}: "
                         f"reference source does not match input source. "

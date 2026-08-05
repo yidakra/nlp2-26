@@ -493,9 +493,12 @@ class Evaluator:
                 )
             start = len(expanded)
             for r_idx, ref_sent in enumerate(ref_sents):
-                # Fallback to the full source only for the rare reference
-                # sentence with no aligned source counterpart.
-                src_sent = src_for_ref[r_idx] or row["src"]
+                # A reference sentence with no aligned source counterpart (a
+                # rare insertion) gets an empty source, NOT the whole document:
+                # reusing the full-document source would reintroduce the
+                # 510-token truncation and cross-sentence mispairing that this
+                # sentence-level alignment exists to eliminate.
+                src_sent = src_for_ref[r_idx]
                 expanded.append({"src": src_sent, "mt": mt_for_ref[r_idx], "ref": ref_sent})
             boundaries.append((start, len(expanded)))
 
